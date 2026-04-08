@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Secure Crypto Tool</title>
+
+<style>
+body {
+    font-family: Arial;
+    background: #0f172a;
+    color: white;
+    text-align: center;
+    padding: 20px;
+}
+.container { max-width: 500px; margin: auto; }
+button {
+    padding: 12px;
+    margin: 10px;
+    border-radius: 10px;
+    border: none;
+    background: #22c55e;
+    font-weight: bold;
+    cursor: pointer;
+}
+input, textarea { width: 100%; padding: 10px; margin-top: 10px; border-radius: 10px; border: none; }
+.hidden { display: none; }
+.timer { margin-top: 10px; font-weight: bold; color: #facc15; }
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<h1>🔐 Secure Crypto Tool</h1>
+
+<!-- MENU -->
+<div id="menu">
+    <button onclick="selectMode('encrypt')">Šifrovat zprávu</button>
+    <button onclick="selectMode('decrypt')">Dešifrovat zprávu</button>
+</div>
+
+<!-- PASSWORD -->
+<div id="passwordStep" class="hidden">
+    <h3>Zadejte tajný klíč</h3>
+    <input type="password" id="password" placeholder="Zadejte libovolný klíč">
+    <button onclick="goNext()">Pokračovat</button>
+</div>
+
+<!-- MESSAGE -->
+<div id="messageStep" class="hidden">
+    <h3 id="modeTitle"></h3>
+    <textarea id="input" rows="4" placeholder="Napište svou zprávu"></textarea>
+    <button onclick="process()">Spustit</button>
+</div>
+
+<!-- RESULT -->
+<div id="resultStep" class="hidden">
+    <h3>Výsledek</h3>
+    <textarea id="output" rows="4"></textarea>
+    <div class="timer" id="timer"></div>
+    <button onclick="copy()">Kopírovat</button>
+    <button onclick="backToMenu()">Zpět</button>
+</div>
+
+</div>
+
+<script>
+let mode = null;
+let timerInterval = null;
+
+// ----- MENU -----
+function selectMode(m) {
+    mode = m;
+    document.getElementById("menu").classList.add("hidden");
+    document.getElementById("passwordStep").classList.remove("hidden");
+}
+
+function goNext() {
+    document.getElementById("passwordStep").classList.add("hidden");
+    document.getElementById("messageStep").classList.remove("hidden");
+    document.getElementById("modeTitle").innerText =
+        mode === "encrypt" ? "Zadejte zprávu k zašifrování" : "Zadejte zprávu k dešifrování";
+}
+
+// ----- PBKDF2 KEY DERIVATION -----
+async function deriveKey(password, salt) {
+    const enc = new TextEncoder();
+    const keyMaterial = await crypto.subtle.importKey(
+        "raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]
+    );
+    return crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt: salt, iterations: 200000, hash: "SHA-256" },
+        keyMaterial,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+    );
+}
+
+// ----- HELPERS -----
+function bufToBase64(buf) { return btoa(String.fromCharCode(...new Uint8Array(buf))); }
+function base64ToBuf(b64) { return Uint8Array.from(atob(b64), c => c.charCodeAt(0)); }
+
+// ----- TIMER -----
+function startTimer(createdTimestamp) {
+    clearInterval(timerInterval);
+    const timerEl = document.getElementById("timer");
+
+    timerInterval = setInterval(() => {
+        const now = new Date();
+        const diff = 24*60*60*1000 - (now - new Date(createdTimestamp));
+
+        if (diff <= 0) {
+            localStorage.removeItem("cryptoMessage");
+            clearInterval(timerInterval);
+            timerEl.innerText = "Zpráva byla zničena.";
+            document.getElementById("output").value = "";
+            return;
+        }
+
+        const hours = Math.floor(diff / (1000*60*60));
+        const minutes = Math.floor((diff % (1000*60*60)) / (1000*60));
+        const seconds = Math.floor((diff % (1000*60)) / 1000);
+
+        timerEl.innerText = `Samo-destrukce za ${hours}h ${minutes}m ${seconds}s`;
+    }, 1000);
+}
+
+// ----- MAIN PROCESS -----
+async function process() {
+    const password = document.getElementById("password").value;
+    const input = document.getElementById("input").value;
+    let output = "";
+
+    if (mode === "encrypt") {
+        try {
+            const salt = crypto.getRandomValues(new Uint8Array(16));
+            const iv = crypto.getRandomValues(new Uint8Array(12));
+            const key = await deriveKey(password, salt);
+
+            const encrypted = await crypto.subtle.encrypt(
+                { name: "AES-GCM", iv: iv },
+                key,
+                new TextEncoder().encode(input)
+            );
+
+            const combined = new Uint8Array(salt.length + iv.length + encrypted.byteLength);
+            combined.set(salt);
+            combined.set(iv, 16);
+            combined.set(new Uint8Array(encrypted), 28);
+
+            output = bufToBase64(combined);
+        } catch(e) {
+            output = "Šifrování selhalo";
+            console.warn(e);
+        }
+
+    } else {
+        try {
+            const data = base64ToBuf(input);
+            const salt = data.slice(0,16);
+            const iv = data.slice(16,28);
+            const ciphertext = data.slice(28);
+
+            const key = await deriveKey(password, salt);
+
+            const decrypted = await crypto.subtle.decrypt(
+                { name: "AES-GCM", iv: iv },
+                key,
+                ciphertext
+            );
+
+            output = new TextDecoder().decode(decrypted);
+        } catch(e) {
+            output = "Dešifrování selhalo nebo špatný klíč";
+            console.warn(e);
+        }
+    }
+
+    const now = new Date();
+    localStorage.setItem("cryptoMessage", JSON.stringify({ message: output, timestamp: now }));
+
+    document.getElementById("output").value = output;
+    document.getElementById("messageStep").classList.add("hidden");
+    document.getElementById("resultStep").classList.remove("hidden");
+
+    startTimer(now);
+}
+
+// ----- COPY & BACK -----
+function copy() { navigator.clipboard.writeText(document.getElementById("output").value); }
+
+function backToMenu() {
+    showMenu();
+}
+
+// ----- SHOW MENU -----
+function showMenu() {
+    clearInterval(timerInterval);
+    document.getElementById("menu").classList.remove("hidden");
+    document.getElementById("passwordStep").classList.add("hidden");
+    document.getElementById("messageStep").classList.add("hidden");
+    document.getElementById("resultStep").classList.add("hidden");
+    document.getElementById("password").value = "";
+    document.getElementById("input").value = "";
+    document.getElementById("output").value = "";
+    document.getElementById("timer").innerText = "";
+    mode = null;
+}
+
+// ----- INIT -----
+window.onload = () => {
+    // vždy hlavní stránka
+    showMenu();
+    // pokud je uložená zpráva, obnovíme timer na pozadí
+    const stored = localStorage.getItem("cryptoMessage");
+    if (stored) {
+        const data = JSON.parse(stored);
+        const created = new Date(data.timestamp);
+        startTimer(created);
+    }
+};
+</script>
+
+</body>
+</html>
